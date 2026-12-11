@@ -14,7 +14,7 @@ use snes_coprocessors::srtc::SRtc;
 use snes_coprocessors::st018::St018;
 use snes_coprocessors::superfx::SuperFx;
 use snes_coprocessors::upd77c25::{Upd77c25, Upd77c25Variant};
-use snes_coprocessors::{superfx, upd77c25};
+use snes_coprocessors::{superfx, unlicensed, upd77c25};
 use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
 use std::mem;
@@ -51,6 +51,9 @@ enum CartridgeType {
     Sdd1,
     Spc7110,
     SuperFx,
+    UnlBitswap,
+    UnlConstant,
+    UnlTekken2,
 }
 
 impl Display for CartridgeType {
@@ -65,6 +68,9 @@ impl Display for CartridgeType {
             Self::Sdd1 => write!(f, "S-DD1"),
             Self::Spc7110 => write!(f, "SPC7110"),
             Self::SuperFx => write!(f, "Super FX"),
+            Self::UnlBitswap => write!(f, "Unlicensed (bitswap)"),
+            Self::UnlConstant => write!(f, "Unlicensed (constant/Genesis-like)"),
+            Self::UnlTekken2 => write!(f, "Unlicensed (4-bit ALU, Tekken 2)"),
         }
     }
 }
@@ -205,6 +211,9 @@ pub enum Cartridge {
         sram: Box<[u8]>,
         st018: St018,
     },
+    UnlBitswap(Rom, unlicensed::UnkBitswap),
+    UnlConstant(Rom, [u8; 4]),
+    UnlTekken2(Rom, unlicensed::UnkTekken2),
 }
 
 impl Cartridge {
@@ -245,7 +254,10 @@ impl Cartridge {
             | CartridgeType::Obc1
             | CartridgeType::Sa1
             | CartridgeType::Sdd1
-            | CartridgeType::SuperFx => LOROM_HEADER_ADDR,
+            | CartridgeType::SuperFx
+            | CartridgeType::UnlBitswap
+            | CartridgeType::UnlConstant
+            | CartridgeType::UnlTekken2 => LOROM_HEADER_ADDR,
             CartridgeType::HiRom | CartridgeType::Spc7110 => HIROM_HEADER_ADDR,
             CartridgeType::ExHiRom => EXHIROM_HEADER_ADDR,
         };
@@ -384,6 +396,8 @@ impl Cartridge {
             CartridgeType::Sdd1 => Self::Sdd1(Sdd1::new(rom, sram)),
             CartridgeType::Spc7110 => Self::Spc7110(Spc7110::new(rom, sram, save_writer)),
             CartridgeType::SuperFx => Self::SuperFx(SuperFx::new(rom, sram, gsu_overclock_factor)),
+            CartridgeType::UnlBitswap => Self::UnlBitswap(Rom(rom), unlicensed::UnkBitswap::new()),
+            _ => todo!("implement the rest"),
         };
 
         Ok((cartridge, timing_mode))
@@ -454,6 +468,16 @@ impl Cartridge {
                     },
                 };
             }
+            Self::UnlBitswap(rom, chip) => {
+                return match (bank, offset) {
+                    (0x80, 0x8000..=0xFFFF) => Some(chip.read()),
+                    _ => match lorom_map_address(address, rom.len() as u32, 0) {
+                        CartridgeAddress::Rom(rom_addr) => Some(rom[rom_addr as usize]),
+                        _ => None,
+                    },
+                };
+            }
+            _ => todo!("implement the rest"),
         };
 
         match mapped_address {
@@ -552,6 +576,12 @@ impl Cartridge {
                 }
                 _ => {}
             },
+            Self::UnlBitswap(_rom, chip) => {
+                if let (0x88, 0x8000..=0xFFFF) = (bank, offset) {
+                    chip.write(value);
+                }
+            }
+            _ => todo!("implement the rest"),
         }
     }
 
@@ -571,7 +601,10 @@ impl Cartridge {
             | Self::DspLoRom { rom, .. }
             | Self::DspHiRom { rom, .. }
             | Self::St01x { rom, .. }
-            | Self::St018 { rom, .. } => mem::take(&mut rom.0).into_vec(),
+            | Self::St018 { rom, .. }
+            | Self::UnlBitswap(rom, ..)
+            | Self::UnlConstant(rom, ..)
+            | Self::UnlTekken2(rom, ..) => mem::take(&mut rom.0).into_vec(),
             Self::Cx4(cx4) => cx4.take_rom(),
             Self::Obc1(obc1) => obc1.take_rom(),
             Self::Sa1(sa1) => sa1.take_rom(),
@@ -591,7 +624,10 @@ impl Cartridge {
             | Self::DspLoRom { rom, .. }
             | Self::DspHiRom { rom, .. }
             | Self::St01x { rom, .. }
-            | Self::St018 { rom, .. } => {
+            | Self::St018 { rom, .. }
+            | Self::UnlBitswap(rom, ..)
+            | Self::UnlConstant(rom, ..)
+            | Self::UnlTekken2(rom, ..) => {
                 *rom = Rom(other_rom.into_boxed_slice());
             }
             Self::Cx4(cx4) => {
@@ -617,7 +653,9 @@ impl Cartridge {
 
     pub fn has_battery(&self) -> bool {
         match self {
-            Self::Cx4(..) => false,
+            Self::Cx4(..) | Self::UnlBitswap(..) | Self::UnlConstant(..) | Self::UnlTekken2(..) => {
+                false
+            }
             Self::ExHiRom { .. }
             | Self::Obc1(..)
             | Self::Spc7110(..)
@@ -649,7 +687,10 @@ impl Cartridge {
             | Self::ExHiRom { .. }
             | Self::DspLoRom { .. }
             | Self::DspHiRom { .. }
-            | Self::Cx4 { .. } => None,
+            | Self::Cx4 { .. }
+            | Self::UnlBitswap(..)
+            | Self::UnlConstant(..)
+            | Self::UnlTekken2(..) => None,
             Self::Obc1(obc1) => Some(obc1.sram()),
             Self::Sa1(sa1) => sa1.sram(),
             Self::Sdd1(sdd1) => sdd1.sram(),
@@ -913,6 +954,27 @@ fn check_for_lorom_coprocessor(rom: &[u8]) -> Option<CartridgeType> {
     // Identified by chipset $25 in the LoROM header area
     if rom[LOROM_HEADER_ADDR + 0x16] == 0x25 {
         return Some(CartridgeType::Obc1);
+    }
+
+    // Check for unlicensed mappers
+    match checksum {
+        // Aladdin 2000
+        // A Bug's Life
+        // King of Fighters '98
+        // Digimon Adventures
+        // King of Fighters 2000
+        // Pokemon Gold and Sliver
+        // Pokemon Stadium
+        // Soul Edge vs. Samurai
+        // X-Men vs. Street Fighter
+        // Street Fighter EX Plus Alpha
+        // Dragon Ball - Final Bout
+        // Hercules
+        0x752A25D3 | 0x014F0FCF | 0x6C303FC9 | 0x4F660972 | 0x5681FBB0 | 0x7C0B798D
+        | 0xC675B93A | 0x5E4ADA04 | 0x40242231 | 0xDAD59B9F | 0x5BBA4EB3 | 0x45874D3D => {
+            return Some(CartridgeType::UnlBitswap);
+        }
+        _ => (),
     }
 
     None
