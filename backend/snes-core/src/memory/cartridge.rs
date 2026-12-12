@@ -54,6 +54,7 @@ enum CartridgeType {
     UnlBitswap,
     UnlConstant,
     UnlCalculator,
+    UnlBSBank,
 }
 
 impl Display for CartridgeType {
@@ -71,6 +72,7 @@ impl Display for CartridgeType {
             Self::UnlBitswap => write!(f, "Unlicensed (bitswap)"),
             Self::UnlConstant => write!(f, "Unlicensed (constant values)"),
             Self::UnlCalculator => write!(f, "Unlicensed (4-bit ALU/shifter)"),
+            Self::UnlBSBank => write!(f, "Unlicensed (bitswap + bank switcher)"),
         }
     }
 }
@@ -214,6 +216,11 @@ pub enum Cartridge {
     UnlBitswap(Rom, unlicensed::UnkBitswap),
     UnlConstant(Rom, [u8; 4]),
     UnlCalculator(Rom, unlicensed::UnkCalculator),
+    UnlBSBank {
+        rom: Rom,
+        bitswap: unlicensed::UnkBitswap,
+        bankswitch: unlicensed::UnkBankswitch,
+    },
 }
 
 impl Cartridge {
@@ -257,7 +264,8 @@ impl Cartridge {
             | CartridgeType::SuperFx
             | CartridgeType::UnlBitswap
             | CartridgeType::UnlConstant
-            | CartridgeType::UnlCalculator => LOROM_HEADER_ADDR,
+            | CartridgeType::UnlCalculator
+            | CartridgeType::UnlBSBank => LOROM_HEADER_ADDR,
             CartridgeType::HiRom | CartridgeType::Spc7110 => HIROM_HEADER_ADDR,
             CartridgeType::ExHiRom => EXHIROM_HEADER_ADDR,
         };
@@ -400,6 +408,11 @@ impl Cartridge {
             CartridgeType::UnlCalculator => {
                 Self::UnlCalculator(Rom(rom), unlicensed::UnkCalculator::new())
             }
+            CartridgeType::UnlBSBank => Self::UnlBSBank {
+                rom: Rom(rom),
+                bitswap: unlicensed::UnkBitswap::new(),
+                bankswitch: unlicensed::UnkBankswitch::new(),
+            },
             _ => todo!("implement the rest"),
         };
 
@@ -484,6 +497,21 @@ impl Cartridge {
                 return match (bank, offset) {
                     (0x80..=0xBF, 0x8000..=0xFFFF) => chip.read(offset as u16),
                     _ => match lorom_map_address(address, rom.len() as u32, 0) {
+                        CartridgeAddress::Rom(rom_addr) => Some(rom[rom_addr as usize]),
+                        _ => None,
+                    },
+                };
+            }
+            Self::UnlBSBank { rom, bitswap, bankswitch } => {
+                return match (bank, offset) {
+                    (0x80..=0xBF, 0x8000..=0xFFFF) => Some(bitswap.read()),
+                    (0xC0..=0xFF, 0x8000..=0xFFFF) => None,
+                    _ => match lorom_map_address(
+                        (address & 0xFFFF)
+                            | (u32::from(bankswitch.translate_bank(bank as u8)) << 16),
+                        rom.len() as u32,
+                        0,
+                    ) {
                         CartridgeAddress::Rom(rom_addr) => Some(rom[rom_addr as usize]),
                         _ => None,
                     },
@@ -598,6 +626,11 @@ impl Cartridge {
                     chip.write(offset as u16, value);
                 }
             }
+            Self::UnlBSBank { rom: _, bitswap, bankswitch } => match (bank, offset) {
+                (0x88..=0xBF, 0x8000..=0xFFFF) => bitswap.write(value),
+                (0xC0..=0xFF, 0x8000..=0xFFFF) => bankswitch.write(value),
+                _ => (),
+            },
             _ => todo!("implement the rest"),
         }
     }
@@ -621,7 +654,8 @@ impl Cartridge {
             | Self::St018 { rom, .. }
             | Self::UnlBitswap(rom, ..)
             | Self::UnlConstant(rom, ..)
-            | Self::UnlCalculator(rom, ..) => mem::take(&mut rom.0).into_vec(),
+            | Self::UnlCalculator(rom, ..)
+            | Self::UnlBSBank { rom, .. } => mem::take(&mut rom.0).into_vec(),
             Self::Cx4(cx4) => cx4.take_rom(),
             Self::Obc1(obc1) => obc1.take_rom(),
             Self::Sa1(sa1) => sa1.take_rom(),
@@ -644,7 +678,8 @@ impl Cartridge {
             | Self::St018 { rom, .. }
             | Self::UnlBitswap(rom, ..)
             | Self::UnlConstant(rom, ..)
-            | Self::UnlCalculator(rom, ..) => {
+            | Self::UnlCalculator(rom, ..)
+            | Self::UnlBSBank { rom, .. } => {
                 *rom = Rom(other_rom.into_boxed_slice());
             }
             Self::Cx4(cx4) => {
@@ -673,7 +708,8 @@ impl Cartridge {
             Self::Cx4(..)
             | Self::UnlBitswap(..)
             | Self::UnlConstant(..)
-            | Self::UnlCalculator(..) => false,
+            | Self::UnlCalculator(..)
+            | Self::UnlBSBank { .. } => false,
             Self::ExHiRom { .. }
             | Self::Obc1(..)
             | Self::Spc7110(..)
@@ -708,7 +744,8 @@ impl Cartridge {
             | Self::Cx4 { .. }
             | Self::UnlBitswap(..)
             | Self::UnlConstant(..)
-            | Self::UnlCalculator(..) => None,
+            | Self::UnlCalculator(..)
+            | Self::UnlBSBank { .. } => None,
             Self::Obc1(obc1) => Some(obc1.sram()),
             Self::Sa1(sa1) => sa1.sram(),
             Self::Sdd1(sdd1) => sdd1.sram(),
@@ -980,14 +1017,16 @@ fn check_for_lorom_coprocessor(rom: &[u8]) -> Option<CartridgeType> {
     // be some unlicensed SNES games with completely unknown mappers (such as Hercules)
     match checksum {
         // Aladdin 2000
-        // Pokemon Stadium
-        // A Bug's Life
-        0x752A25D3 | 0xC675B93A | 0x014F0FCF => {
+        0x752A25D3 => {
             return Some(CartridgeType::UnlBitswap);
         }
         // Street Fighter EX Plus Alpha
         0xDAD59B9F => {
             return Some(CartridgeType::UnlCalculator);
+        }
+        // King of Fighters 98
+        0x6C303FC9 => {
+            return Some(CartridgeType::UnlBSBank);
         }
         _ => (),
     }

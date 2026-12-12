@@ -22,21 +22,44 @@ impl UnkBitswap {
     pub fn write(&mut self, byte: u8) {
         let mut value = byte;
 
-        log::info!("Latch written: {byte:02X}");
+        log::debug!("Latch written: {byte:02X}");
 
         // Bitswap and unscramble the value.
         value = value.reverse_bits();
         value = ((value & 0b0111_1100) >> 2) | ((value & 0b11) << 5) | (value & 0b1000_0000);
 
-        log::info!("Latch decoded: {value:02X}");
+        log::debug!("Latch decoded: {value:02X}");
         self.latch = value;
     }
 
     #[must_use]
     pub fn read(&self) -> u8 {
-        log::info!("Latch read: {:02X}", self.latch);
+        log::debug!("Latch read: {:02X}", self.latch);
 
         self.latch
+    }
+}
+
+/// Unknown bank-switching chip, usually used in combination with the bitswapping chip.
+/// TODO: This chip is undocumented and has only been reverse engineered from the ROM. (meaning
+/// just guesswork here)
+#[derive(Debug, Clone, Encode, Decode, PartialClone)]
+pub struct UnkBankswitch {
+    page: u8,
+}
+
+impl UnkBankswitch {
+    #[must_use]
+    pub fn new() -> UnkBankswitch {
+        UnkBankswitch { page: 0 }
+    }
+
+    pub fn write(&mut self, byte: u8) {
+        self.page = byte & 0x7F;
+    }
+
+    pub fn translate_bank(&mut self, bank: u8) -> u8 {
+        bank.wrapping_add(self.page)
     }
 }
 
