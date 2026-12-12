@@ -34,15 +34,104 @@ impl UnkBitswap {
 
     #[must_use]
     pub fn read(&self) -> u8 {
+        log::info!("Latch read: {:02X}", self.latch);
+
         self.latch
     }
 }
 
-/// Unknown copy-protection chip for Tekken 2
+/// Unknown ALU/shifting register-based chip.
 #[derive(Debug, Clone, Encode, Decode, PartialClone)]
-pub struct UnkTekken2 {
+pub struct UnkCalculator {
     // actually 4-bit
     value: u8,
-    operation: u8,
-    direction: u8,
+    operation: CalculatorOp,
+    direction: bool,
+}
+
+#[derive(Debug, Clone, Encode, Decode, PartialClone)]
+enum CalculatorOp {
+    Arithmetic,
+    Shift,
+}
+
+impl UnkCalculator {
+    #[must_use]
+    pub fn new() -> UnkCalculator {
+        UnkCalculator { value: 0, operation: CalculatorOp::Arithmetic, direction: false }
+    }
+
+    fn process(&mut self, address: u16) -> Option<u8> {
+        match (address >> 8) & 0b111 {
+            0x00 => {
+                self.value = 0;
+                self.operation = CalculatorOp::Arithmetic;
+                self.direction = false;
+
+                None
+            }
+            0x01 => {
+                // Process the operation
+                let value = match self.operation {
+                    CalculatorOp::Arithmetic => {
+                        if self.direction {
+                            // decrement
+                            self.value - 1
+                        } else {
+                            // increment
+                            self.value + 1
+                        }
+                    }
+                    CalculatorOp::Shift => {
+                        if self.direction {
+                            // shift right
+                            self.value >> 1
+                        } else {
+                            // shift left
+                            self.value << 1
+                        }
+                    }
+                };
+
+                Some(value & 0xF)
+            }
+            0x02 => {
+                self.value |= 0b1;
+                None
+            }
+            0x03 => {
+                self.value |= 0b10;
+                None
+            }
+            0x04 => {
+                self.value |= 0b100;
+                None
+            }
+            0x05 => {
+                self.value |= 0b1000;
+                None
+            }
+            0x06 => {
+                self.direction = true;
+                None
+            }
+            0x07 => {
+                self.operation = CalculatorOp::Shift;
+                None
+            }
+            _ => {
+                log::warn!("Unknown command sent to the mapper: [{address:02X}]");
+                None
+            }
+        }
+    }
+
+    pub fn write(&mut self, address: u16, _value: u8) {
+        // We don't care about the value.
+        self.process(address);
+    }
+
+    pub fn read(&mut self, address: u16) -> Option<u8> {
+        self.process(address)
+    }
 }

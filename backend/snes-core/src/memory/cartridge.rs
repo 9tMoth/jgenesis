@@ -53,7 +53,7 @@ enum CartridgeType {
     SuperFx,
     UnlBitswap,
     UnlConstant,
-    UnlTekken2,
+    UnlCalculator,
 }
 
 impl Display for CartridgeType {
@@ -69,8 +69,8 @@ impl Display for CartridgeType {
             Self::Spc7110 => write!(f, "SPC7110"),
             Self::SuperFx => write!(f, "Super FX"),
             Self::UnlBitswap => write!(f, "Unlicensed (bitswap)"),
-            Self::UnlConstant => write!(f, "Unlicensed (constant/Genesis-like)"),
-            Self::UnlTekken2 => write!(f, "Unlicensed (4-bit ALU, Tekken 2)"),
+            Self::UnlConstant => write!(f, "Unlicensed (constant values)"),
+            Self::UnlCalculator => write!(f, "Unlicensed (4-bit ALU/shifter)"),
         }
     }
 }
@@ -213,7 +213,7 @@ pub enum Cartridge {
     },
     UnlBitswap(Rom, unlicensed::UnkBitswap),
     UnlConstant(Rom, [u8; 4]),
-    UnlTekken2(Rom, unlicensed::UnkTekken2),
+    UnlCalculator(Rom, unlicensed::UnkCalculator),
 }
 
 impl Cartridge {
@@ -257,7 +257,7 @@ impl Cartridge {
             | CartridgeType::SuperFx
             | CartridgeType::UnlBitswap
             | CartridgeType::UnlConstant
-            | CartridgeType::UnlTekken2 => LOROM_HEADER_ADDR,
+            | CartridgeType::UnlCalculator => LOROM_HEADER_ADDR,
             CartridgeType::HiRom | CartridgeType::Spc7110 => HIROM_HEADER_ADDR,
             CartridgeType::ExHiRom => EXHIROM_HEADER_ADDR,
         };
@@ -397,6 +397,9 @@ impl Cartridge {
             CartridgeType::Spc7110 => Self::Spc7110(Spc7110::new(rom, sram, save_writer)),
             CartridgeType::SuperFx => Self::SuperFx(SuperFx::new(rom, sram, gsu_overclock_factor)),
             CartridgeType::UnlBitswap => Self::UnlBitswap(Rom(rom), unlicensed::UnkBitswap::new()),
+            CartridgeType::UnlCalculator => {
+                Self::UnlCalculator(Rom(rom), unlicensed::UnkCalculator::new())
+            }
             _ => todo!("implement the rest"),
         };
 
@@ -470,7 +473,16 @@ impl Cartridge {
             }
             Self::UnlBitswap(rom, chip) => {
                 return match (bank, offset) {
-                    (0x80, 0x8000..=0xFFFF) => Some(chip.read()),
+                    (0x80..=0xBF, 0x8000..=0xFFFF) => Some(chip.read()),
+                    _ => match lorom_map_address(address, rom.len() as u32, 0) {
+                        CartridgeAddress::Rom(rom_addr) => Some(rom[rom_addr as usize]),
+                        _ => None,
+                    },
+                };
+            }
+            Self::UnlCalculator(rom, chip) => {
+                return match (bank, offset) {
+                    (0x80..=0xBF, 0x8000..=0xFFFF) => chip.read(offset as u16),
                     _ => match lorom_map_address(address, rom.len() as u32, 0) {
                         CartridgeAddress::Rom(rom_addr) => Some(rom[rom_addr as usize]),
                         _ => None,
@@ -577,8 +589,13 @@ impl Cartridge {
                 _ => {}
             },
             Self::UnlBitswap(_rom, chip) => {
-                if let (0x88, 0x8000..=0xFFFF) = (bank, offset) {
+                if let (0x88..=0xFF, 0x8000..=0xFFFF) = (bank, offset) {
                     chip.write(value);
+                }
+            }
+            Self::UnlCalculator(_rom, chip) => {
+                if let (0x80..=0xBF, 0x8000..=0xFFFF) = (bank, offset) {
+                    chip.write(offset as u16, value);
                 }
             }
             _ => todo!("implement the rest"),
@@ -604,7 +621,7 @@ impl Cartridge {
             | Self::St018 { rom, .. }
             | Self::UnlBitswap(rom, ..)
             | Self::UnlConstant(rom, ..)
-            | Self::UnlTekken2(rom, ..) => mem::take(&mut rom.0).into_vec(),
+            | Self::UnlCalculator(rom, ..) => mem::take(&mut rom.0).into_vec(),
             Self::Cx4(cx4) => cx4.take_rom(),
             Self::Obc1(obc1) => obc1.take_rom(),
             Self::Sa1(sa1) => sa1.take_rom(),
@@ -627,7 +644,7 @@ impl Cartridge {
             | Self::St018 { rom, .. }
             | Self::UnlBitswap(rom, ..)
             | Self::UnlConstant(rom, ..)
-            | Self::UnlTekken2(rom, ..) => {
+            | Self::UnlCalculator(rom, ..) => {
                 *rom = Rom(other_rom.into_boxed_slice());
             }
             Self::Cx4(cx4) => {
@@ -653,9 +670,10 @@ impl Cartridge {
 
     pub fn has_battery(&self) -> bool {
         match self {
-            Self::Cx4(..) | Self::UnlBitswap(..) | Self::UnlConstant(..) | Self::UnlTekken2(..) => {
-                false
-            }
+            Self::Cx4(..)
+            | Self::UnlBitswap(..)
+            | Self::UnlConstant(..)
+            | Self::UnlCalculator(..) => false,
             Self::ExHiRom { .. }
             | Self::Obc1(..)
             | Self::Spc7110(..)
@@ -690,7 +708,7 @@ impl Cartridge {
             | Self::Cx4 { .. }
             | Self::UnlBitswap(..)
             | Self::UnlConstant(..)
-            | Self::UnlTekken2(..) => None,
+            | Self::UnlCalculator(..) => None,
             Self::Obc1(obc1) => Some(obc1.sram()),
             Self::Sa1(sa1) => sa1.sram(),
             Self::Sdd1(sdd1) => sdd1.sram(),
@@ -957,22 +975,19 @@ fn check_for_lorom_coprocessor(rom: &[u8]) -> Option<CartridgeType> {
     }
 
     // Check for unlicensed mappers
+    //
+    // TODO: More research is needed. Current documentations are pretty lacking and there seems to
+    // be some unlicensed SNES games with completely unknown mappers (such as Hercules)
     match checksum {
         // Aladdin 2000
-        // A Bug's Life
-        // King of Fighters '98
-        // Digimon Adventures
-        // King of Fighters 2000
-        // Pokemon Gold and Sliver
         // Pokemon Stadium
-        // Soul Edge vs. Samurai
-        // X-Men vs. Street Fighter
-        // Street Fighter EX Plus Alpha
-        // Dragon Ball - Final Bout
-        // Hercules
-        0x752A25D3 | 0x014F0FCF | 0x6C303FC9 | 0x4F660972 | 0x5681FBB0 | 0x7C0B798D
-        | 0xC675B93A | 0x5E4ADA04 | 0x40242231 | 0xDAD59B9F | 0x5BBA4EB3 | 0x45874D3D => {
+        // A Bug's Life
+        0x752A25D3 | 0xC675B93A | 0x014F0FCF => {
             return Some(CartridgeType::UnlBitswap);
+        }
+        // Street Fighter EX Plus Alpha
+        0xDAD59B9F => {
+            return Some(CartridgeType::UnlCalculator);
         }
         _ => (),
     }
