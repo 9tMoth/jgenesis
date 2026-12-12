@@ -974,6 +974,30 @@ fn check_for_lorom_coprocessor(rom: &[u8]) -> Option<CartridgeType> {
         }
     }
 
+    log::info!("Checksum: {checksum:02X}");
+    // Check for unlicensed mappers. This check is at the very beginning because unlicensed ROMs
+    // usually have malformed headers.
+    //
+    // TODO: More research is needed. Current documentations are pretty lacking and there seems to
+    // be some unlicensed SNES games with completely unknown mappers (such as Hercules)
+    match checksum {
+        // Aladdin 2000
+        0x752A25D3 => {
+            return Some(CartridgeType::UnlBitswap);
+        }
+        // Street Fighter EX Plus Alpha
+        0xDAD59B9F => {
+            return Some(CartridgeType::UnlCalculator);
+        }
+        // King of Fighters 98
+        // King of Fighters 2000 (TODO: CRC is wrong because of ROM truncation from whoever is calling
+        // check_for_lorom_coprocessor, pls check.)
+        0x6C303FC9 | 0xA7813943 => {
+            return Some(CartridgeType::UnlBSBank);
+        }
+        _ => (),
+    }
+
     let lorom_map_byte = rom[LOROM_HEADER_ADDR + HEADER_MAP_OFFSET];
 
     // Check for CX4
@@ -1009,26 +1033,6 @@ fn check_for_lorom_coprocessor(rom: &[u8]) -> Option<CartridgeType> {
     // Identified by chipset $25 in the LoROM header area
     if rom[LOROM_HEADER_ADDR + 0x16] == 0x25 {
         return Some(CartridgeType::Obc1);
-    }
-
-    // Check for unlicensed mappers
-    //
-    // TODO: More research is needed. Current documentations are pretty lacking and there seems to
-    // be some unlicensed SNES games with completely unknown mappers (such as Hercules)
-    match checksum {
-        // Aladdin 2000
-        0x752A25D3 => {
-            return Some(CartridgeType::UnlBitswap);
-        }
-        // Street Fighter EX Plus Alpha
-        0xDAD59B9F => {
-            return Some(CartridgeType::UnlCalculator);
-        }
-        // King of Fighters 98
-        0x6C303FC9 => {
-            return Some(CartridgeType::UnlBSBank);
-        }
-        _ => (),
     }
 
     None
