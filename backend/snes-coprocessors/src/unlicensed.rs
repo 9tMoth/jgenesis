@@ -70,6 +70,7 @@ pub struct UnkCalculator {
     value: u8,
     operation: CalculatorOp,
     direction: bool,
+    cancel: bool,
 }
 
 #[derive(Debug, Clone, Encode, Decode, PartialClone)]
@@ -85,16 +86,24 @@ impl UnkCalculator {
     }
 
     fn process(&mut self, address: u16) -> Option<u8> {
-        match (address >> 8) & 0b111 {
+        match (address >> 8) & 0b1111 {
             0x00 => {
+                // Clear all
                 self.value = 0;
                 self.operation = CalculatorOp::Arithmetic;
                 self.direction = false;
+                self.cancel = false;
 
                 None
             }
             0x01 => {
-                // Process the operation
+                // Process the operation and return result (no change).
+                if self.cancel {
+                    // If the operation has been cancelled, then we shouldn't do anything to the
+                    // value.
+                    return Some(self.value & 0x0F);
+                }
+
                 let value = match self.operation {
                     CalculatorOp::Arithmetic => {
                         if self.direction {
@@ -119,31 +128,51 @@ impl UnkCalculator {
                 Some(value & 0xF)
             }
             0x02 => {
+                // Set bit 0
                 self.value |= 0b1;
+                self.cancel = false;
                 None
             }
             0x03 => {
+                // Set bit 1
                 self.value |= 0b10;
+                self.cancel = false;
                 None
             }
             0x04 => {
+                // Set bit 2
                 self.value |= 0b100;
+                self.cancel = false;
                 None
             }
             0x05 => {
+                // Set bit 3
                 self.value |= 0b1000;
+                self.cancel = false;
                 None
             }
             0x06 => {
+                // Set direction
                 self.direction = true;
+                self.cancel = false;
                 None
             }
             0x07 => {
+                // Set operation
                 self.operation = CalculatorOp::Shift;
+                self.cancel = false;
+                None
+            }
+            0x08 => {
+                // Do not apply operation to value (until the next change happens).
+                // NOTE: guessed from A Bug's Life's code
+                self.cancel = true;
+
                 None
             }
             _ => {
                 log::warn!("Unknown command sent to the mapper: [{address:02X}]");
+                self.cancel = false;
                 None
             }
         }
